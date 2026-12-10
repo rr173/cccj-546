@@ -40,3 +40,27 @@ class SubscriberError(DeliveryError):
 
 class AckError(DeliveryError):
     """An acknowledgement position is invalid (for example in the future)."""
+
+
+class ExpiryError(DBMError, ValueError):
+    """Base error for expiry registration and watermark problems.
+
+    It also derives from :class:`ValueError` so callers catching the
+    standard argument-error exception still see bad expiry requests.
+    """
+
+
+class WatermarkError(ExpiryError):
+    """A requested cleanup watermark is not strictly above the current one."""
+
+
+class HoldError(DBMError):
+    """Base error for investigation hold (evidence preservation) problems."""
+
+
+class HoldClosed(HoldError):
+    """An investigation hold has been closed and can no longer be used."""
+
+
+class TransactionError(DBMError):
+    """A read transaction is invalid (for example already closed)."""

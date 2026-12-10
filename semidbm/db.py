@@ -6,6 +6,7 @@ to dumbdbm while improving and fixing some of dumbdbm's
 problems.
 
 In addition to the basic dbm interface this module supports
+
 *range reviews*: a caller can open a review over a key range
 ``[start, end)`` which pins a consistent snapshot of that range.
 When the review is finished the caller can request a release; if any
@@ -14,6 +15,33 @@ was opened, the release fails with a conflict, otherwise a durable
 :class:`semidbm.review.ReleaseCredential` is issued.  See
 :meth:`_SemiDBM.open_review`.
 
+It also supports the retention features used for temporary weather
+station observations:
+
+* *expiry takedown*: :meth:`_SemiDBM.set_expiry` pins an integer expiry
+  instant to the currently live version of a key.  A plain assignment
+  always starts a new version that does not inherit the previous
+  version's expiry, even when the bytes are identical (and likewise after
+  a delete/re-insert).
+* a monotonic *cleanup watermark*: :meth:`_SemiDBM.advance_watermark`
+  pushes the watermark forward (it starts at zero and never moves back)
+  and takes every observation whose expiry is not later than the new
+  watermark out of ordinary reads and key listings in one batch.  The
+  watermark and expiry registrations survive closing and reopening.
+* *investigation holds*: :meth:`_SemiDBM.preserve_evidence` keeps the
+  whole byte value of a key under a unique investigation id, immutable
+  against later overwrites, deletes and expiry takedowns; two ids may
+  hold different versions of the same key and the holds are durable.
+  :meth:`_SemiDBM.close_hold` closes an investigation so its body can no
+  longer be read or the id reused.
+* *read transactions*: :meth:`_SemiDBM.open_read_transaction` fixes a
+  consistent whole-database view at open time (including the first read
+  of any given key), stable across interleaved writes, watermark
+  advances, holds and compactions on the same handle.
+
+All retention state lives in an append only, checksummed
+``retention`` log; partial trailing writes are discarded on load and
+every mutating retention operation is fsynced before it returns.
 """
 import os
 import sys
@@ -24,7 +52,8 @@ import struct
 
 from semidbm.exceptions import (
     DBMLoadError, DBMChecksumError, DBMError, ReviewError, ReviewConflict,
-    DeliveryError, SubscriberError, AckError)
+    DeliveryError, SubscriberError, AckError, ExpiryError, WatermarkError,
+    HoldError, HoldClosed, TransactionError)
 from semidbm.loaders import _DELETED, FILE_FORMAT_VERSION, FILE_IDENTIFIER
 from semidbm.review import (
     Review, ReleaseCredential, RELEASE_HEADER_SIZE, encode_release_record,
@@ -32,6 +61,9 @@ from semidbm.review import (
 from semidbm.delivery import (
     DeliveryStore, Subscriber, DeliveryFacade, Change, Operation, DELETE,
     normalize_operations)
+from semidbm.retention import (
+    RetentionLog, Evidence, RETENTION_FILE_NAME, RETENTION_COMPACT_SUFFIX)
+from semidbm.transaction import ReadTransaction
 from semidbm import compat
 
 
@@ -101,6 +133,12 @@ class _SemiDBM(object):
         self._subscriber_handles = {}
         # Convenience facade: db.delivery.submit/register/claim/ack.
         self.delivery = DeliveryFacade(self)
+        # --- Expiry takedown, cleanup watermark and investigation holds ---
+        # RetentionLog owns the append only ``retention`` log and the
+        # in memory watermark / expiry / hold state.
+        self._retention = None
+        # transaction id -> ReadTransaction (in memory only)
+        self._transactions = {}
         self._load_db()
 
     def _check_open(self):
@@ -113,6 +151,17 @@ class _SemiDBM(object):
 
     def _load_db(self):
         self._create_db_dir()
+        # Remove stale leftovers from an interrupted data compaction and
+        # an interrupted retention log rewrite before anything is opened.
+        if self._writable:
+            for stale in (self._data_filename + _COMPACT_SUFFIX,
+                          os.path.join(self._dbdir,
+                                       RETENTION_FILE_NAME +
+                                       RETENTION_COMPACT_SUFFIX)):
+                if os.path.exists(stale):
+                    os.remove(stale)
+        # Load the data index first so the retention log can tell which
+        # expiry frames still describe a live version while replaying.
         self._index, valid_size = self._load_index(self._data_filename)
         if self._writable:
             actual_size = os.path.getsize(self._data_filename)
@@ -122,18 +171,71 @@ class _SemiDBM(object):
                 # writes append to a clean, fully valid file.  The
                 # partial operation never takes effect.
                 os.truncate(self._data_filename, valid_size)
-            # Remove a stale leftover from an interrupted compaction.
-            stale = self._data_filename + _COMPACT_SUFFIX
-            if os.path.exists(stale):
-                os.remove(stale)
+        # Replay the retention log against the live key set; frames whose
+        # version has already been replaced, deleted or taken down do not
+        # resurrect state.  Loading also truncates any torn trailing frame.
+        self._retention = RetentionLog(
+            self._dbdir, writable=self._writable,
+            live_keys=set(self._index))
         self._data_fd = os.open(self._data_filename, compat.DATA_OPEN_FLAGS)
         self._current_offset = os.lseek(self._data_fd, 0, os.SEEK_END)
+        # Apply any committed watermark whose tombstone batch did not make
+        # it to the data file before the previous process exited.  This is
+        # idempotent: once the tombstones exist the set is always empty.
+        self._reconcile_expired_entries()
+        if self._writable:
+            # Drop spent expiry/watermark frames from the append only log
+            # so repeated takedown/reopen cycles cannot grow it unbounded.
+            self._retention.prune_dead_frames(self._renamer)
         self._load_release_log()
         # Load (and crash-recover) the revision delivery logs.  This also
         # removes stale .compact leftovers from an interrupted log
         # rewrite.
         self._delivery = DeliveryStore(
             self._dbdir, writable=self._writable, renamer=self._renamer)
+
+    def _delete_blob(self, key, deleted=_DELETED, crc32=crc32,
+                     pack=struct.pack):
+        key_size = pack('!ii', len(key), deleted)
+        crc = pack('!I', crc32(key) & 0xffffffff)
+        return key_size + key + crc
+
+    def _reconcile_expired_entries(self):
+        """Make the live index match the committed retention state.
+
+        A committed watermark advance makes every entry with
+        ``expiry <= watermark`` disappear from ordinary reads as one
+        batch.  The retention frame is fsynced before the tombstones are
+        written, so after a crash in between, reopening must finish the
+        takedown here.  Expiry registrations whose version has already
+        been replaced or taken down are discarded as well.
+        """
+        retention = self._retention
+        watermark = retention.watermark
+        # Expiry registrations can only refer to versions still live.
+        for key in list(retention.expiry):
+            if key not in self._index:
+                retention.forget_expiry(key)
+        expired = [key for key, expiry in retention.expiry.items()
+                   if expiry <= watermark]
+        if not expired:
+            return
+        if not self._writable:
+            # Read only handles simply hide the taken-down entries.
+            for key in expired:
+                self._index.pop(key, None)
+                retention.forget_expiry(key)
+            return
+        for key in expired:
+            blob = self._delete_blob(key)
+            try:
+                _write_all(self._data_fd, blob)
+            except Exception:
+                os.ftruncate(self._data_fd, self._current_offset)
+                raise
+            self._current_offset += len(blob)
+            self._index.pop(key, None)
+            retention.forget_expiry(key)
 
     def _load_index(self, filename):
         # This method is only used upon instantiation to populate
@@ -278,6 +380,10 @@ class _SemiDBM(object):
             # Update the in memory index.
             self._index[key] = (value_offset, val_size)
             self._current_offset += len(blob)
+            # A plain assignment always starts a new version; even a
+            # same-value overwrite does not inherit the previous
+            # version's expiry registration.
+            self._retention.forget_expiry(key)
             # Every successful single-key assignment is one delivery
             # revision (same-value overwrites included).  The record is
             # appended without an extra fsync: the legacy interface keeps
@@ -310,6 +416,9 @@ class _SemiDBM(object):
             self._track_delete(key)
             del self._index[key]
             self._current_offset += len(blob)
+            # The deleted version is gone, so is any expiry that was
+            # registered against it; a later re-insert starts fresh.
+            self._retention.forget_expiry(key)
             # Every successful delete is one delivery revision carrying a
             # deletion marker.
             position = self._delivery.head + 1
@@ -351,17 +460,22 @@ class _SemiDBM(object):
             if self._release_fd is not None:
                 os.close(self._release_fd)
                 self._release_fd = None
+            if self._retention is not None:
+                self._retention.close()
             if self._delivery is not None:
                 self._delivery.close()
             self._closed = True
             self._invalidate_reviews()
 
     def _invalidate_reviews(self):
-        # Open reviews do not survive the db being closed; only issued
-        # credentials are kept (they live in the release log).
+        # Open reviews and read transactions do not survive the db being
+        # closed; only issued credentials and persisted holds are kept.
         for review in self._reviews.values():
             review._closed = True
         self._reviews.clear()
+        for txn in self._transactions.values():
+            txn._closed = True
+        self._transactions.clear()
         self._versions.clear()
 
     def sync(self):
@@ -380,6 +494,8 @@ class _SemiDBM(object):
         os.fsync(self._data_fd)
         if self._release_fd is not None:
             os.fsync(self._release_fd)
+        if self._retention is not None:
+            self._retention.fsync()
         if self._delivery is not None:
             self._delivery.fsync()
 
@@ -399,7 +515,7 @@ class _SemiDBM(object):
         # opened between batches sees the whole batch at one position.
         # Called before self._index[key] is updated, so the old entry is
         # still visible for the pre-session version (seq 0).
-        if not self._reviews:
+        if not self._has_snapshot_readers():
             return
         vs = self._versions.get(key)
         if vs is None:
@@ -425,7 +541,7 @@ class _SemiDBM(object):
     def _record_delete_version(self, key, seq):
         # Record a tombstone at an explicit sequence number.  Called
         # before del self._index[key].
-        if not self._reviews:
+        if not self._has_snapshot_readers():
             return
         vs = self._versions.get(key)
         if vs is None:
@@ -437,36 +553,46 @@ class _SemiDBM(object):
             self._prune_key_versions(key)
         self._mark_reviews(key)
 
+    def _has_snapshot_readers(self):
+        return bool(self._reviews) or bool(self._transactions)
+
+    def _reader_seqs(self):
+        # Sequence numbers of every currently open snapshot reader;
+        # versions that none of them can observe are pruned.
+        seqs = [review._seq for review in self._reviews.values()]
+        seqs.extend(txn._seq for txn in self._transactions.values())
+        return seqs
+
     def _mark_reviews(self, key):
         for review in self._reviews.values():
             if review.start <= key < review.end:
                 review._conflicted = True
 
     def _prune_key_versions(self, key):
-        # Drop historical versions of ``key`` that no open review can
-        # observe.  A version i is observable by a review with sequence
-        # number t iff seq_i <= t < seq_(i+1); the last (current)
-        # version is always kept.
+        # Drop historical versions of ``key`` that no open review or read
+        # transaction can observe.  A version i is observable by a reader
+        # with sequence number t iff seq_i <= t < seq_(i+1); the last
+        # (current) version is always kept.
         vs = self._versions.get(key)
         if vs is None:
             return
-        if not self._reviews:
+        if not self._has_snapshot_readers():
             del self._versions[key]
             return
         if len(vs) == 1:
             return
-        review_seqs = [review._seq for review in self._reviews.values()]
+        reader_seqs = self._reader_seqs()
         kept = []
         for i in range(len(vs) - 1):
             seq_i = vs[i][0]
             seq_next = vs[i + 1][0]
-            for t in review_seqs:
+            for t in reader_seqs:
                 if seq_i <= t < seq_next:
                     kept.append(vs[i])
                     break
         kept.append(vs[-1])
         if len(kept) == 1 and kept[0][1] is None:
-            # Only a tombstone remains and no open review needs the
+            # Only a tombstone remains and no open reader needs the
             # versions before it; the absence of an entry is equivalent.
             del self._versions[key]
         else:
@@ -629,11 +755,16 @@ class _SemiDBM(object):
     def _close_review(self, review):
         review._closed = True
         self._reviews.pop(review.id, None)
-        if self._reviews:
+        self._prune_after_reader_closed()
+
+    def _prune_after_reader_closed(self):
+        # Reclaim historical versions that no remaining snapshot reader
+        # (review or read transaction) can observe.
+        if self._has_snapshot_readers():
             for key in list(self._versions):
                 self._prune_key_versions(key)
         else:
-            # No open reviews: no historical versions are needed.
+            # No open readers: no historical versions are needed.
             self._versions.clear()
 
     def _append_release_record(self, record):
@@ -654,6 +785,439 @@ class _SemiDBM(object):
         self._release_valid_size += len(record)
 
     # ------------------------------------------------------------------
+    # Expiry takedown and cleanup watermark
+    # ------------------------------------------------------------------
+
+    @property
+    def watermark(self):
+        """The current cleanup watermark (nonnegative int, starts at 0)."""
+        self._check_open()
+        return self._retention.watermark
+
+    def expiry_of(self, key):
+        """Return the expiry instant registered for the current version
+        of ``key``, or ``None`` if none is registered.
+
+        A registration always belongs to one specific version: a new
+        assignment (or a delete followed by a re-insert) starts a version
+        without any expiry, even when the byte value is unchanged.
+        """
+        self._check_open()
+        key = _to_bytes(key, 'key')
+        return self._retention.expiry.get(key)
+
+    def set_expiry(self, key, expiry):
+        """Register or update the expiry instant of the current version.
+
+        :param key: The key of an observation that is currently in the
+            business database (bytes or str).
+        :param expiry: A nonnegative integer instant.  The registration
+            is pinned to the version currently live; later assignments
+            do not inherit it.  Updating replaces the instant of this
+            same version.
+        :raises KeyError: if ``key`` is not currently live (for example
+            it was deleted or already taken down).
+        :raises semidbm.ExpiryError: if ``expiry`` is not a nonnegative
+            integer or is not later than the current cleanup watermark.
+        :raises semidbm.DBMError: if the db is closed or read only.
+
+        The registration is synced to disk before this returns.
+        """
+        key = _to_bytes(key, 'key')
+        expiry = self._check_expiry_instant(expiry)
+        with self._lock:
+            self._check_open()
+            self._check_writable('register an expiry')
+            if key not in self._index:
+                raise KeyError(key)
+            self._retention.append_expiry(key, expiry)
+
+    def _check_expiry_instant(self, expiry):
+        if isinstance(expiry, bool) or not isinstance(expiry, int):
+            raise ExpiryError(
+                'expiry instant must be an integer, got %s'
+                % type(expiry).__name__)
+        if expiry < 0:
+            raise ExpiryError(
+                'expiry instant must be nonnegative, got %d' % expiry)
+        if expiry <= self._retention.watermark:
+            raise ExpiryError(
+                'expiry instant %d is not later than the current '
+                'watermark %d.' % (expiry, self._retention.watermark))
+        return expiry
+
+    def advance_watermark(self, watermark):
+        """Advance the cleanup watermark to ``watermark``.
+
+        The watermark starts at zero and can never move backwards: an
+        earlier target raises :class:`semidbm.WatermarkError` and changes
+        nothing, while re-advancing to the current instant is an
+        idempotent no-op (no frame is appended and no entry is taken down
+        again).  After a successful advance, all live observations whose
+        registered expiry is not later than the new watermark disappear
+        together from ordinary reads (``db[key]``, ``key in db``,
+        :meth:`keys` and
+        iteration).  The advance and the whole takedown batch are
+        atomic across crashes: the retention frame is committed before
+        the tombstones are written, so reopening finishes an interrupted
+        takedown automatically.
+        """
+        if isinstance(watermark, bool) or not isinstance(watermark, int):
+            raise WatermarkError(
+                'watermark must be an integer, got %s'
+                % type(watermark).__name__)
+        with self._lock:
+            self._check_open()
+            self._check_writable('advance the watermark')
+            current = self._retention.watermark
+            if watermark < current:
+                # The watermark can never move backwards.
+                raise WatermarkError(
+                    'watermark can only move forward (current: %d, '
+                    'requested: %d).' % (current, watermark))
+            if watermark == current:
+                # Re-advancing to the same instant has no extra effect:
+                # no frame is appended and nothing is taken down again.
+                return current
+            retention = self._retention
+            # Commit the new watermark durably first.  If the process
+            # exits after this point, reopening takes the batch down.
+            retention.append_watermark(watermark)
+            expired = sorted(
+                key for key, expiry in retention.expiry.items()
+                if expiry <= watermark)
+            # Write the tombstones as one batch, bumping the version
+            # sequence once so snapshot readers see the whole takedown at
+            # one position.
+            if expired:
+                self._seq += 1
+                seq = self._seq
+                for key in expired:
+                    blob = self._delete_blob(key)
+                    try:
+                        _write_all(self._data_fd, blob)
+                    except Exception:
+                        os.ftruncate(self._data_fd,
+                                     self._current_offset)
+                        raise
+                    self._current_offset += len(blob)
+                    self._record_delete_version(key, seq)
+                    self._index.pop(key, None)
+                    retention.forget_expiry(key)
+                os.fsync(self._data_fd)
+                # One delivery revision carrying the whole batch, so
+                # change subscribers observe the takedown atomically too.
+                position = self._delivery.head + 1
+                self._delivery.append_revision(
+                    position, [(key, None) for key in expired])
+            return watermark
+
+    def _check_writable(self, action):
+        if not self._writable:
+            raise DBMError("Can't %s: db opened in read only mode."
+                           % action)
+
+    # ------------------------------------------------------------------
+    # Investigation holds (evidence preservation)
+    # ------------------------------------------------------------------
+
+    def preserve_evidence(self, hold_id, key):
+        """Preserve the current value of ``key`` under ``hold_id``.
+
+        The investigation id must be unique.  Preserving records the
+        whole byte value that ``key`` has while it is still in the
+        business database; later overwrites, deletes and expiry takedowns
+        never change what :meth:`read_evidence` returns for the id.
+
+        Reusing an existing id with the same key is idempotent and keeps
+        pointing at the originally preserved version (even if that
+        investigation has since been closed, in which case it stays
+        closed).  Reusing an id with a different key raises
+        :class:`semidbm.HoldError`; reusing a closed id raises
+        :class:`semidbm.HoldClosed`.
+
+        :raises KeyError: if ``key`` is not currently live.
+        :raises semidbm.HoldClosed: if ``hold_id`` names an already
+            closed investigation.
+        :raises semidbm.HoldError: if the id exists for another key or
+            the db is read only.
+
+        The hold is synced to disk (including the value it references)
+        before this returns.
+        """
+        hold_id = self._normalise_hold_id(hold_id)
+        key = _to_bytes(key, 'key')
+        with self._lock:
+            self._check_open()
+            self._check_writable('preserve evidence')
+            retention = self._retention
+            existing = retention.holds.get(hold_id)
+            if existing is not None:
+                if existing['closed']:
+                    # A closed investigation can never be reopened,
+                    # regardless of the key supplied.
+                    raise HoldClosed(
+                        'Investigation hold %r has been closed and cannot '
+                        'be used again.' % (hold_id,))
+                if existing['key'] != key:
+                    raise HoldError(
+                        'Investigation hold %r already preserves key %r; '
+                        'it cannot be reused for key %r.'
+                        % (hold_id, existing['key'], key))
+                return Evidence(self, hold_id, existing['key'])
+            if key not in self._index:
+                raise KeyError(key)
+            offset, size = self._index[key]
+            # Make sure the referenced bytes are on disk before the hold
+            # frame references them.
+            os.fsync(self._data_fd)
+            retention.append_hold(hold_id, key, offset, size)
+            return Evidence(self, hold_id, key)
+
+    def read_evidence(self, hold_id):
+        """Return the byte value preserved under investigation ``hold_id``.
+
+        :raises semidbm.HoldError: if the id is unknown.
+        :raises semidbm.HoldClosed: if that investigation was closed.
+        """
+        self._check_open()
+        hold_id = self._normalise_hold_id(hold_id)
+        retention = self._retention
+        retention.check_hold_readable(hold_id)
+        state = retention.holds[hold_id]
+        return self._read_value_at(state['key'], state['offset'],
+                                   state['size'])
+
+    def close_hold(self, hold_id):
+        """Close investigation ``hold_id``.
+
+        Afterwards the id can neither read the preserved body nor be used
+        to preserve evidence again.  Closing an unknown id raises
+        :class:`semidbm.HoldError`; closing an already closed hold is a
+        no-op.  The closure is synced to disk before this returns.
+        """
+        self._check_open()
+        hold_id = self._normalise_hold_id(hold_id)
+        with self._lock:
+            self._check_writable('close an investigation')
+            retention = self._retention
+            if hold_id not in retention.holds:
+                raise HoldError(
+                    'Unknown investigation hold %r.' % (hold_id,))
+            if retention.is_hold_closed(hold_id):
+                return
+            retention.append_hold_closed(hold_id)
+
+    def hold_is_closed(self, hold_id):
+        """Whether investigation ``hold_id`` has been closed.
+
+        Unknown ids raise :class:`semidbm.HoldError`.
+        """
+        self._check_open()
+        hold_id = self._normalise_hold_id(hold_id)
+        if hold_id not in self._retention.holds:
+            raise HoldError('Unknown investigation hold %r.' % (hold_id,))
+        return self._retention.is_hold_closed(hold_id)
+
+    def hold_ids(self):
+        """Return all known investigation ids, including closed ones."""
+        self._check_open()
+        return sorted(self._retention.holds)
+
+    def get_evidence(self, hold_id):
+        """Return an :class:`semidbm.retention.Evidence` handle for an
+        existing hold, or ``None`` if the id is unknown."""
+        self._check_open()
+        hold_id = self._normalise_hold_id(hold_id)
+        state = self._retention.holds.get(hold_id)
+        if state is None:
+            return None
+        return Evidence(self, hold_id, state['key'])
+
+    def _is_hold_closed(self, hold_id):
+        return self._retention.is_hold_closed(hold_id)
+
+    @staticmethod
+    def _normalise_hold_id(hold_id):
+        from semidbm.retention import _normalise_hold_id
+        return _normalise_hold_id(hold_id)
+
+    # ------------------------------------------------------------------
+    # Read transactions (whole-database snapshot reads)
+    # ------------------------------------------------------------------
+
+    def open_read_transaction(self):
+        """Open a read transaction pinned to the database as of now.
+
+        Every read through the returned
+        :class:`semidbm.transaction.ReadTransaction` -- including the
+        first read of any given key -- sees the value that was live when
+        the transaction opened, even if the watermark is advanced, the
+        key is overwritten or deleted while it is open.  Read
+        transactions, ordinary writes, watermark advances, holds and
+        compactions may all interleave on the same database handle.
+
+        Read transactions are in memory only and do not survive
+        :meth:`close`; close them explicitly (or use them as context
+        managers) to release the record versions they pin.
+        """
+        with self._lock:
+            self._check_open()
+            txn = ReadTransaction(self, uuid.uuid4().hex, self._seq)
+            self._transactions[txn.id] = txn
+            return txn
+
+    def _check_txn(self, txn):
+        self._check_open()
+        if txn._closed:
+            raise TransactionError(
+                'Read transaction %r is closed.' % txn.id)
+
+    def _txn_get(self, txn, key):
+        self._check_txn(txn)
+        version = self._version_at(key, txn._seq)
+        if version is None:
+            raise KeyError(key)
+        return self._read_value_at(key, version[0], version[1])
+
+    def _txn_contains(self, txn, key):
+        self._check_txn(txn)
+        return self._version_at(key, txn._seq) is not None
+
+    def _txn_visible_keys(self, txn):
+        self._check_txn(txn)
+        with self._lock:
+            seq = txn._seq
+            candidates = set(self._index)
+            candidates.update(self._versions)
+            visible = [key for key in candidates
+                       if self._version_at(key, seq) is not None]
+            visible.sort()
+            return visible
+
+    def _txn_keys(self, txn):
+        return iter(self._txn_visible_keys(txn))
+
+    def _txn_items(self, txn):
+        self._check_txn(txn)
+        for key in self._txn_visible_keys(txn):
+            yield key, self._txn_get(txn, key)
+
+    def _txn_values(self, txn):
+        self._check_txn(txn)
+        for key in self._txn_visible_keys(txn):
+            yield self._txn_get(txn, key)
+
+    def _txn_len(self, txn):
+        return len(self._txn_visible_keys(txn))
+
+    def _close_read_transaction(self, txn):
+        with self._lock:
+            if txn._closed:
+                return
+            txn._closed = True
+            self._transactions.pop(txn.id, None)
+            self._prune_after_reader_closed()
+
+    # ------------------------------------------------------------------
+    # Batch revisions and durable change delivery
+    # ------------------------------------------------------------------
+
+    def batch_revise(self, changes):
+        """Atomically apply one batch revision.
+
+        ``changes`` is a mapping or a sequence of ``(key, value)`` pairs;
+        a value of :data:`semidbm.DELETE` (or ``None``) means delete the
+        key.  The whole batch is one revision: all operations share one
+        sequence number (so snapshot readers see all of it or none) and
+        one change-log record.  Same-value overwrites still produce a new
+        revision (and a new version, so expiry registrations are not
+        inherited).
+
+        :raises semidbm.BatchError: if the batch is empty, lists a key
+            twice, or deletes a key that is not currently live.
+        """
+        from semidbm.exceptions import BatchError
+        ops = normalize_operations(changes)
+        with self._lock:
+            self._check_open()
+            self._check_writable('submit a batch revision')
+            for key, value in ops:
+                if value is None and key not in self._index:
+                    raise BatchError(
+                        'cannot delete missing key %r in batch revision'
+                        % (key,))
+            blobs = []
+            for key, value in ops:
+                if value is None:
+                    blobs.append((key, None, self._delete_blob(key)))
+                else:
+                    key_size = len(key)
+                    checksum = struct.pack(
+                        '!I', crc32(key + value) & 0xffffffff)
+                    blob = (struct.pack('!ii', key_size, len(value)) +
+                            key + value + checksum)
+                    value_offset = self._current_offset + 8 + key_size
+                    blobs.append((key, (value_offset, len(value)), blob))
+            try:
+                for _key, _loc, blob in blobs:
+                    _write_all(self._data_fd, blob)
+            except Exception:
+                os.ftruncate(self._data_fd, self._current_offset)
+                raise
+            # One shared sequence number for the whole batch.
+            self._seq += 1
+            seq = self._seq
+            for key, loc, blob in blobs:
+                self._current_offset += len(blob)
+                if loc is None:
+                    self._record_delete_version(key, seq)
+                    del self._index[key]
+                    self._retention.forget_expiry(key)
+                else:
+                    self._record_set_version(key, loc[0], loc[1], seq)
+                    self._index[key] = loc
+                    self._retention.forget_expiry(key)
+            position = self._delivery.head + 1
+            self._delivery.append_revision(
+                position,
+                [(key, None if value is None else value)
+                 for key, value in ops])
+            return position
+
+    def register_subscriber(self, name):
+        """Register (or resume) a named change-log subscriber."""
+        self._check_open()
+        self._check_writable('register a subscriber')
+        state = self._delivery.register(name)
+        handle = self._subscriber_handles.get(name)
+        if handle is None:
+            handle = Subscriber(self, name)
+            self._subscriber_handles[name] = handle
+        return handle
+
+    def _subscriber_claim(self, name, limit):
+        self._check_open()
+        return self._delivery.claim(name, limit)
+
+    def _subscriber_ack(self, name, position):
+        self._check_open()
+        self._check_writable('acknowledge revisions')
+        return self._delivery.acknowledge(name, int(position))
+
+    def get_change(self, position):
+        """Return the :class:`semidbm.delivery.Change` at ``position``."""
+        self._check_open()
+        return self._delivery.get_change(int(position))
+
+    def compact_delivery(self):
+        """Reclaim acknowledged change history and checkpoint subscribers."""
+        with self._lock:
+            self._check_open()
+            self._check_writable('compact the delivery logs')
+            return self._compact_delivery_logs()
+
+    # ------------------------------------------------------------------
     # Compaction
     # ------------------------------------------------------------------
 
@@ -668,18 +1232,21 @@ class _SemiDBM(object):
         As a general rule of thumb, the more non read updates you do,
         the more space you'll save when you compact.
 
-        Compaction is safe to run while reviews are open: record
-        versions that an open review can still observe are carried over
-        to the new file, everything else is reclaimed.  Compaction does
-        not affect any review's release eligibility.
+        Compaction is safe to run while reviews or read transactions are
+        open: record versions that an open snapshot reader can still
+        observe are carried over to the new file, everything else is
+        reclaimed.  Values preserved by investigation holds are carried
+        over as well (with their offsets remapped in the retention log),
+        so holds stay readable after compaction and reopen.  Compaction
+        does not affect any review's release eligibility.
         """
         with self._lock:
             self._check_open()
             compact_filename = self._data_filename + _COMPACT_SUFFIX
             if os.path.exists(compact_filename):
                 os.remove(compact_filename)
-            new_index, new_versions, new_offset = self._write_compacted(
-                compact_filename)
+            new_index, new_versions, new_offset, offset_remap = \
+                self._write_compacted(compact_filename)
             # Atomically replace the data file.  The old fd is closed
             # first so the space of the old file is really reclaimed and
             # no deleted-but-open file lingers.
@@ -691,6 +1258,12 @@ class _SemiDBM(object):
             self._versions = new_versions
             self._current_offset = new_offset
             self._fsync_dir()
+            # Rewrite the retention log against the compacted data file:
+            # drop spent expiry/watermark history and remap every held
+            # value's offset.  Done while no other process can interleave.
+            if self._writable and self._retention is not None:
+                self._retention.compact(self._renamer, offset_remap)
+                self._fsync_dir()
             # Reclaim change-history space that every registered
             # downstream has acknowledged, and checkpoint the subscriber
             # registry.  Unacknowledged revisions are preserved and the
@@ -715,9 +1288,19 @@ class _SemiDBM(object):
             self._fsync_dir()
 
     def _write_compacted(self, compact_filename):
-        # Streams the live records (plus the historical versions pinned
-        # by open reviews) to a new data file.  Returns the new index,
-        # the remapped version table and the new end offset.
+        # Streams the live records, the historical versions pinned by open
+        # snapshot readers (reviews and read transactions) and the values
+        # preserved by investigation holds to a new data file.  Returns
+        # the new index, the remapped version table, the new end offset
+        # and a (key, old offset) -> new offset remap for retention
+        # records.
+        #
+        # Records are grouped per key and written in two stages: every
+        # non-current (historical or held) version of a key first, then
+        # its business-current record last -- a value record for live
+        # keys, a tombstone for dead ones.  That ordering makes a plain
+        # replay of the new file end on exactly the business state, while
+        # holds and snapshot readers keep addressing the older versions.
         crc32_ = crc32
         pack = struct.pack
         fd = os.open(compact_filename,
@@ -725,6 +1308,34 @@ class _SemiDBM(object):
         offset = _HEADER_SIZE
         new_index = {}
         new_versions = {}
+        # (key, old value offset) -> new value offset; used to remap
+        # holds.  The key is part of the identity because value offsets
+        # are reused across the history of different keys and even across
+        # versions of one key when no snapshot reader observed the gap
+        # between them.
+        offset_remap = {}
+        # key -> sorted unique (old_offset, old_size) versions that must
+        # be carried but are not the business-current record.
+        extra_locations = {}
+
+        def remember_extra(key, old_offset, old_size):
+            extra_locations.setdefault(key, set()).add(
+                (old_offset, old_size))
+
+        # Gather every location that needs carrying besides the live
+        # index entries: versions pinned by open snapshot readers ...
+        for key, vs in self._versions.items():
+            for _seq, version_offset, version_size in vs:
+                if version_offset is not None:
+                    remember_extra(key, version_offset, version_size)
+        # ... and versions preserved by open investigation holds.
+        for state in self._retention.holds.values():
+            if not state['closed']:
+                remember_extra(state['key'], state['offset'],
+                               state['size'])
+
+        all_keys = set(self._index)
+        all_keys.update(extra_locations)
         try:
             _write_all(fd, FILE_IDENTIFIER +
                        pack('!HH', *FILE_FORMAT_VERSION))
@@ -746,50 +1357,51 @@ class _SemiDBM(object):
                 _write_all(fd, blob)
                 offset += len(blob)
 
-            # Live keys and their pinned historical versions.
-            for key in self._index:
-                vs = self._versions.get(key)
-                if vs is None:
-                    value = self._read_value_at(key, *self._index[key])
+            def carry_value(key, old_offset, old_size):
+                # Copy one value version into the new file, unless the
+                # same (key, old offset) location was already carried
+                # (multiple readers/holds can pin the same version).
+                identity = (key, old_offset)
+                if identity in offset_remap:
+                    return offset_remap[identity], old_size
+                value = self._read_value_at(key, old_offset, old_size)
+                new_offset, new_size = append_record(key, value)
+                offset_remap[identity] = new_offset
+                return new_offset, new_size
+
+            for key in sorted(all_keys):
+                live = self._index.get(key)
+                live_offset = live[0] if live is not None else None
+                # Stage 1: every non-current version of this key.
+                extra_entries = sorted(
+                    loc for loc in extra_locations.get(key, ())
+                    if loc[0] != live_offset)
+                for old_offset, old_size in extra_entries:
+                    carry_value(key, old_offset, old_size)
+                if live is not None:
+                    # Stage 2a: the business-current value record is the
+                    # last record of this key, so replay ends on it.
+                    old_offset, old_size = live
+                    value = self._read_value_at(key, old_offset, old_size)
                     new_index[key] = append_record(key, value)
-                    continue
-                entries = []
-                for version_seq, version_offset, version_size in vs[:-1]:
-                    if version_offset is None:
-                        entries.append((version_seq, None, None))
-                    else:
-                        value = self._read_value_at(key, version_offset,
-                                                    version_size)
-                        entries.append(
-                            (version_seq,) + append_record(key, value))
-                # The current version is written last so that replaying
-                # the new file yields the current state.
-                value = self._read_value_at(key, *self._index[key])
-                new_index[key] = append_record(key, value)
-                entries.append((vs[-1][0],) + new_index[key])
-                new_versions[key] = entries
-            # Deleted keys that still have pinned historical versions.
-            for key, vs in self._versions.items():
-                if key in self._index:
-                    continue
-                entries = []
-                wrote_data = False
-                for version_seq, version_offset, version_size in vs[:-1]:
-                    if version_offset is None:
-                        entries.append((version_seq, None, None))
-                    else:
-                        value = self._read_value_at(key, version_offset,
-                                                    version_size)
-                        entries.append(
-                            (version_seq,) + append_record(key, value))
-                        wrote_data = True
-                if wrote_data:
-                    # Make sure replaying the new file does not
-                    # resurrect the deleted key.
+                    offset_remap[(key, old_offset)] = new_index[key][0]
+                else:
+                    # Stage 2b: dead key -- end on a tombstone so replay
+                    # never resurrects it.
                     append_delete_record(key)
-                # The last entry is the tombstone describing the
-                # current (deleted) state.
-                entries.append(vs[-1])
+
+            # Rebuild the in-memory version table for still-open snapshot
+            # readers, remapping their offsets onto the new file.
+            for key, vs in self._versions.items():
+                entries = []
+                for version_seq, version_offset, version_size in vs:
+                    if version_offset is None:
+                        entries.append((version_seq, None, None))
+                    else:
+                        entries.append(
+                            (version_seq,
+                             offset_remap[(key, version_offset)],
+                             version_size))
                 new_versions[key] = entries
             os.fsync(fd)
         except Exception:
@@ -800,7 +1412,7 @@ class _SemiDBM(object):
                 pass
             raise
         os.close(fd)
-        return new_index, new_versions, offset
+        return new_index, new_versions, offset, offset_remap
 
     def _fsync_dir(self):
         # Best effort fsync of the db directory so the rename performed
@@ -842,6 +1454,8 @@ class _SemiDBMReadOnly(_SemiDBM):
         if self._release_fd is not None:
             os.close(self._release_fd)
             self._release_fd = None
+        if self._retention is not None:
+            self._retention.close()
         if self._delivery is not None:
             self._delivery.close()
         self._closed = True
@@ -871,7 +1485,11 @@ class _SemiDBMNew(_SemiDBM):
                          os.path.join(self._dbdir, 'subscribers'),
                          os.path.join(self._dbdir, 'changes' + _COMPACT_SUFFIX),
                          os.path.join(self._dbdir,
-                                      'subscribers' + _COMPACT_SUFFIX)):
+                                      'subscribers' + _COMPACT_SUFFIX),
+                         os.path.join(self._dbdir, RETENTION_FILE_NAME),
+                         os.path.join(self._dbdir,
+                                      RETENTION_FILE_NAME +
+                                      RETENTION_COMPACT_SUFFIX)):
             if os.path.exists(filename):
                 os.remove(filename)
 

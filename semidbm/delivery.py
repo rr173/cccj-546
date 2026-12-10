@@ -97,6 +97,10 @@ SUB_REGISTER = 1
 SUB_ACK = 2
 SUB_SNAPSHOT = 3
 
+# Sentinel watermark meaning "reclaim every revision" (no subscribers
+# exist, so nothing downstream can need the change history).
+DROP_ALL_REVISIONS = object()
+
 _HEADER_STRUCT = struct.Struct('!HH')
 _U8_STRUCT = struct.Struct('!B')
 _U16_STRUCT = struct.Struct('!H')
@@ -170,8 +174,9 @@ class Change(int):
     where deletions carry :data:`DELETE`.
     """
 
-    __slots__ = ('_operations',)
-
+    # An ``int`` subtype cannot declare nonempty ``__slots__`` (CPython
+    # raises "nonempty __slots__ not supported for subtype of 'int'"), so
+    # the operations are carried in a regular instance attribute.
     def __new__(cls, position, operations):
         obj = int.__new__(cls, int(position))
         obj._operations = tuple(operations)
@@ -757,11 +762,17 @@ class ChangeLog(_FrameLog):
 
         Returns True if the log was rewritten.  ``watermark is None``
         means no subscriber acknowledgement exists yet and nothing is
-        reclaimed.
+        reclaimed.  The sentinel :data:`DROP_ALL_REVISIONS` (used when
+        there are no subscribers at all) reclaims every revision.
         """
         if watermark is None:
             return False
-        keep = [p for p in self.order if p > int(watermark)]
+        if not self.order:
+            return False
+        if watermark == DROP_ALL_REVISIONS:
+            keep = []
+        else:
+            keep = [p for p in self.order if p > int(watermark)]
         if len(keep) == len(self.order):
             return False
         temp_path = self.path + COMPACT_SUFFIX
@@ -969,9 +980,19 @@ class DeliveryStore(object):
     def compact(self):
         """Garbage collect processed change history and checkpoint the
         subscriber registry.  Safe to call with open reviews; reviews
-        pin data-file versions, not log records."""
-        watermark = self.watermark()
-        rewritten_changes = self.changes.compact(self._renamer, watermark)
+        pin data-file versions, not log records.
+
+        With no registered subscribers nothing downstream needs the
+        change history, so the whole change log is reclaimed; the next
+        revision simply starts a fresh log at the next (unchanged)
+        position number.
+        """
+        if not self.subscribers.subscribers:
+            rewritten_changes = self.changes.compact(
+                self._renamer, DROP_ALL_REVISIONS)
+        else:
+            watermark = self.watermark()
+            rewritten_changes = self.changes.compact(self._renamer, watermark)
         rewritten_subs = self.subscribers.compact(self._renamer)
         return rewritten_changes or rewritten_subs
 
