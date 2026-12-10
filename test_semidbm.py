@@ -311,31 +311,49 @@ class TestSemiDBM(SemiDBMTest):
     def test_file_thats_truncated(self):
         # Let's say that the file header is fine, but part
         # of the header for an individual record has been
-        # trunated.
+        # trunated.  This happens when the process dies in the
+        # middle of a write.  The partial record is ignored on
+        # load, previously synced records are preserved, and the
+        # db remains usable.
         db = self.open_db_file()
         db['foo'] = 'bar'
+        db['baz'] = 'quux'
         db.close()
-        # Now let's truncate the file to only 10 bytes which
-        # will include the file header and part of an entry
-        # header.
+        # Keep the file header (8 bytes), the complete first record
+        # (8 + 3 + 3 + 4 = 18 bytes) and two bytes of the second
+        # record's header.
         with self.open_data_file(mode='rb') as f:
             contents = f.read()
         with self.open_data_file(mode='wb') as f2:
-            f2.write(contents[:10])
-        self.assertRaises(semidbm.DBMLoadError, self.open_db_file)
+            f2.write(contents[:28])
+        db2 = self.open_db_file()
+        self.assertEqual(db2['foo'], b'bar')
+        # The partial record did not take effect.
+        self.assertNotIn('baz', db2)
+        # And the db can keep accepting writes.
+        db2['baz'] = 'quux2'
+        db2.close()
+        db3 = self.open_db_file()
+        self.assertEqual(db3['foo'], b'bar')
+        self.assertEqual(db3['baz'], b'quux2')
+        db3.close()
 
     def test_key_size_says_to_read_past_end_of_file(self):
         # We can create this situation by creating an entry
-        # and truncating the key/value part.
+        # and truncating the key/value part.  The partial trailing
+        # record is ignored on load instead of failing the open.
         db = self.open_db_file()
         db['foo'] = 'bar'
+        db['abc'] = 'defgh'
         db.close()
-        # From the end we have a 4 byte checksum + 3 bytes for
-        # the key and 3 bytes for the value, or a total of
-        # 10 bytes.  We'll chop off 8 which means we're missing
-        # the checksum, the value, and one byte of the key.
+        # From the end of the second record we have a 4 byte checksum +
+        # 5 bytes for the value.  We'll chop off 8 which means we're
+        # missing the checksum and part of the value.
         self.truncate_data_file(bytes_from_end=8)
-        self.assertRaises(semidbm.DBMLoadError, self.open_db_file)
+        db2 = self.open_db_file()
+        self.assertEqual(db2['foo'], b'bar')
+        self.assertNotIn('abc', db2)
+        db2.close()
 
 
 @unittest.skipIf(mmap is None, 'mmap required')

@@ -95,6 +95,30 @@ large sizes as space is never reclaimed.  Semidbm addresses this by adding a
 ``compact()`` method that will rewrite the data file to a minimal size.
 
 
+Range Reviews and Releases
+==========================
+
+A caller can pin a consistent snapshot of a key range ``[start, end)`` by
+opening a *review*.  The review reads the range one record at a time in key
+order, exactly as it was when the review was opened, unaffected by later
+writes, deletes or compactions.  When the review is done, the caller requests
+a *release* carrying a report id.  If any record in the range was added,
+overwritten or deleted after the review was opened, the release fails with a
+``ReviewConflict``; otherwise a durable ``ReleaseCredential`` (review id,
+range, report id) is issued, which can be looked up by review id even after
+reopening the database::
+
+    db = semidbm.open('testdb', 'c')
+    review = db.open_review(b'station/', b'station0')
+    for key, value in review.items():
+        check(key, value)
+    try:
+        credential = review.release(b'report-0007')
+    except semidbm.ReviewConflict:
+        print 'range was modified during the review'
+    db.close()
+
+
 Performance
 ===========
 
