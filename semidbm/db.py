@@ -38,6 +38,17 @@ station observations:
   consistent whole-database view at open time (including the first read
   of any given key), stable across interleaved writes, watermark
   advances, holds and compactions on the same handle.
+* *correction orders*: :meth:`_SemiDBM.submit_correction` applies a batch
+  revision under a caller chosen unique order id and makes the order the
+  current change source of every key it touches (deleted keys included).
+  While it remains the source of all of its keys,
+  :meth:`_SemiDBM.withdraw_correction` rolls the whole order back in one
+  durable, subscriber-visible revision, restoring each key's pre-order
+  content (or absence) and previous change source.  An ordinary
+  assignment, delete or expiry takedown permanently releases the
+  affected keys; eligibility, pre-states and idempotent withdrawal
+  positions live in the checksummed, append only ``corrections`` log and
+  survive crashes, reopening and compaction.
 
 All retention state lives in an append only, checksummed
 ``retention`` log; partial trailing writes are discarded on load and
@@ -53,16 +64,21 @@ import struct
 from semidbm.exceptions import (
     DBMLoadError, DBMChecksumError, DBMError, ReviewError, ReviewConflict,
     DeliveryError, SubscriberError, AckError, ExpiryError, WatermarkError,
-    HoldError, HoldClosed, TransactionError)
+    HoldError, HoldClosed, TransactionError, CorrectionError,
+    CorrectionConflict, BatchError)
 from semidbm.loaders import _DELETED, FILE_FORMAT_VERSION, FILE_IDENTIFIER
 from semidbm.review import (
     Review, ReleaseCredential, RELEASE_HEADER_SIZE, encode_release_record,
     parse_release_records, release_file_header, _to_bytes)
 from semidbm.delivery import (
-    DeliveryStore, Subscriber, DeliveryFacade, Change, Operation, DELETE,
-    normalize_operations)
+    DeliveryStore, Subscriber, DeliveryFacade, DELETE,
+    normalize_operations, REVISION_CORRECTION_SUBMIT,
+    REVISION_CORRECTION_WITHDRAW)
 from semidbm.retention import (
     RetentionLog, Evidence, RETENTION_FILE_NAME, RETENTION_COMPACT_SUFFIX)
+from semidbm.corrections import (
+    CorrectionLog, CorrectionOrder, CORRECTIONS_FILE_NAME,
+    CORRECTIONS_COMPACT_SUFFIX)
 from semidbm.transaction import ReadTransaction
 from semidbm import compat
 
@@ -84,6 +100,18 @@ def _write_all(fd, data):
         if written <= 0:
             raise DBMError('Unable to write to db file.')
         view = view[written:]
+
+
+# Test-only fault injection hook: when not None, it is called with the
+# target file name before every appending write.  Raising inside it (as a
+# simulated process crash) leaves the exact on-disk state at that point,
+# which the torn-tail recovery paths are tested against.
+_write_fault = None
+
+
+def _fault_point(filename):
+    if _write_fault is not None:
+        _write_fault(filename)
 
 
 class _SemiDBM(object):
@@ -151,13 +179,17 @@ class _SemiDBM(object):
 
     def _load_db(self):
         self._create_db_dir()
-        # Remove stale leftovers from an interrupted data compaction and
-        # an interrupted retention log rewrite before anything is opened.
+        # Remove stale leftovers from an interrupted data compaction, an
+        # interrupted retention log rewrite and an interrupted correction
+        # log rewrite before anything is opened.
         if self._writable:
             for stale in (self._data_filename + _COMPACT_SUFFIX,
                           os.path.join(self._dbdir,
                                        RETENTION_FILE_NAME +
-                                       RETENTION_COMPACT_SUFFIX)):
+                                       RETENTION_COMPACT_SUFFIX),
+                          os.path.join(self._dbdir,
+                                       CORRECTIONS_FILE_NAME +
+                                       CORRECTIONS_COMPACT_SUFFIX)):
                 if os.path.exists(stale):
                     os.remove(stale)
         # Load the data index first so the retention log can tell which
@@ -177,6 +209,11 @@ class _SemiDBM(object):
         self._retention = RetentionLog(
             self._dbdir, writable=self._writable,
             live_keys=set(self._index))
+        # Replay the correction order log.  This restores the key ->
+        # current change source ownership table and every order's stored
+        # pre-states; torn trailing frames are truncated away.
+        self._corrections = CorrectionLog(
+            self._dbdir, writable=self._writable)
         self._data_fd = os.open(self._data_filename, compat.DATA_OPEN_FLAGS)
         self._current_offset = os.lseek(self._data_fd, 0, os.SEEK_END)
         # Apply any committed watermark whose tombstone batch did not make
@@ -184,6 +221,10 @@ class _SemiDBM(object):
         # idempotent: once the tombstones exist the set is always empty.
         self._reconcile_expired_entries()
         if self._writable:
+            # Finish any correction submission/withdrawal whose durable
+            # log frame was synced but whose data records or change-log
+            # revisions did not make it to disk before the crash.
+            self._reconcile_corrections()
             # Drop spent expiry/watermark frames from the append only log
             # so repeated takedown/reopen cycles cannot grow it unbounded.
             self._retention.prune_dead_frames(self._renamer)
@@ -193,6 +234,12 @@ class _SemiDBM(object):
         # rewrite.
         self._delivery = DeliveryStore(
             self._dbdir, writable=self._writable, renamer=self._renamer)
+        if self._writable:
+            # Recreate change-log revisions that a durable correction
+            # frame references but the (best effort, sync based) change
+            # log lost in the crash.
+            self._reconcile_delivery()
+            self.sync()
 
     def _delete_blob(self, key, deleted=_DELETED, crc32=crc32,
                      pack=struct.pack):
@@ -236,6 +283,167 @@ class _SemiDBM(object):
             self._current_offset += len(blob)
             self._index.pop(key, None)
             retention.forget_expiry(key)
+
+    def _append_value_record(self, key, value, seq=None):
+        """Append one assignment record and update index/version state.
+
+        Returns the new ``(offset, size)``.  A partial write is truncated
+        away, so the call either commits fully or leaves no trace.
+        """
+        key_size = len(key)
+        checksum = struct.pack('!I', crc32(key + value) & 0xffffffff)
+        blob = (struct.pack('!ii', key_size, len(value)) + key + value +
+                checksum)
+        value_offset = self._current_offset + 8 + key_size
+        _write_all(self._data_fd, blob)
+        self._current_offset += len(blob)
+        if seq is None:
+            self._track_set(key, value_offset, len(value))
+        else:
+            self._record_set_version(key, value_offset, len(value), seq)
+        self._index[key] = (value_offset, len(value))
+        return value_offset, len(value)
+
+    def _append_tombstone_record(self, key, seq=None):
+        """Append one deletion record and update index/version state."""
+        blob = self._delete_blob(key)
+        _write_all(self._data_fd, blob)
+        self._current_offset += len(blob)
+        if seq is None:
+            self._track_delete(key)
+        else:
+            self._record_delete_version(key, seq)
+        self._index.pop(key, None)
+
+    def _release_owner(self, key):
+        """Durably end an order's ownership of ``key`` because an
+        ordinary write, delete or expiry takedown overwrote it."""
+        owner = self._corrections.owners.get(key)
+        if owner is not None:
+            self._corrections.remember_release(owner, key)
+
+    def _reconcile_corrections(self):
+        """Make the data file match every durable correction order frame.
+
+        A submission or withdrawal frame is fsynced before its data
+        records are written, so a crash in between is finished here on
+        reopen, all or nothing.  Each frame records the data file offset
+        one past its whole record batch: a file at least that long means
+        the batch completed (partial tails were already truncated during
+        the index load), while a shorter file means the batch was torn
+        and is re-appended from the frame.  Pre-states stored in the log
+        make every step replayable without consulting the (possibly
+        compacted) change log.
+        """
+        corrections = self._corrections
+        # A fresh sequence number for any records this recovery appends;
+        # no in-session snapshot readers exist while loading, so the
+        # exact number only has to be strictly above any prior one.
+        seq = self._seq + 1
+        pending_fsync = False
+        for order_id, order in corrections.orders.items():
+            if not order['withdrawn']:
+                end_offset = order['data_offset']
+                targets = [(key, new_value)
+                           for key, _pre, _owner, new_value
+                           in order['entries']]
+            elif order['entries']:
+                end_offset = order['withdraw_data_offset']
+                targets = [(key, pre_value)
+                           for key, pre_value, _owner, _new
+                           in order['entries']]
+            else:
+                # Compacted log: only the withdrawal marker survives, so
+                # nothing remains to restore here.
+                continue
+            if self._current_offset < end_offset:
+                # Interrupted batch: re-append every record from the
+                # frame.  Torn partial tails were truncated away during
+                # the index load, so this starts at a clean offset.
+                for key, value in targets:
+                    if value is None:
+                        self._append_tombstone_record(key, seq)
+                    else:
+                        self._append_value_record(key, value, seq)
+                        # Restored bodies are ordinary assignments and do
+                        # not inherit the replaced version's expiry.
+                        self._retention.forget_expiry(key)
+                    pending_fsync = True
+        if pending_fsync:
+            os.fsync(self._data_fd)
+            # Expiry registrations may have been dropped above; prune the
+            # dead frames while we are already in recovery.
+            self._retention.has_dead_frames = True
+        self._reconcile_ownership()
+
+    def _reconcile_ownership(self):
+        """Make the key -> source ownership table match the live data.
+
+        The corrections log is fsynced before, and ordinary writes only
+        release an owned key *after*, their data records.  A crash in
+        that window can leave a data record on disk without its durable
+        release frame.  For every still-active order, a key whose live
+        value differs from the order's written value (or whose presence
+        disagrees with a deletion) was clearly overwritten by a later
+        change source, so the order loses eligibility for it even though
+        the release frame was lost.  Identical bytes never trigger this:
+        a genuinely surviving order keeps full eligibility.
+        """
+        for order_id, order in self._corrections.orders.items():
+            if order['withdrawn']:
+                continue
+            for key, _pre, _owner, new_value in order['entries']:
+                if self._corrections.owners.get(key) != order_id:
+                    continue
+                if new_value is None:
+                    overwritten = key in self._index
+                else:
+                    loc = self._index.get(key)
+                    if loc is None:
+                        overwritten = True
+                    else:
+                        overwritten = (
+                            self._read_value_at(key, loc[0], loc[1]) !=
+                            new_value)
+                if overwritten:
+                    # Reflect the lost release frame without appending
+                    # another one: eligibility is derived from this table.
+                    del self._corrections.owners[key]
+
+    def _reconcile_delivery(self):
+        """Recreate change-log revisions that durable correction frames
+        reference but the change log no longer contains.
+
+        Positions below the log's compaction base were reclaimed on
+        purpose and are skipped; anything above it that a correction
+        references must exist, and a missing revision is rebuilt so
+        subscribers see exactly the durable outcome.
+        """
+        changes = self._delivery.changes
+        base = changes.base_position
+        missing = []
+        for order_id, order in self._corrections.orders.items():
+            position = order['position']
+            if (position is not None and position > base and
+                    position not in changes.records):
+                ops = [(key, new_value)
+                       for key, _pre, _owner, new_value
+                       in order['entries']]
+                missing.append((position, ops,
+                                REVISION_CORRECTION_SUBMIT, order_id))
+            wposition = order['withdraw_position']
+            if (wposition is not None and wposition > base and
+                    wposition not in changes.records):
+                ops = [(key, pre_value)
+                       for key, pre_value, _owner, _new
+                       in order['entries']]
+                missing.append((wposition, ops,
+                                REVISION_CORRECTION_WITHDRAW, order_id))
+        missing.sort(key=lambda item: item[0])
+        for position, ops, kind, order_id in missing:
+            changes.append_revision(position, ops, kind, order_id)
+        if missing:
+            changes.fsync()
 
     def _load_index(self, filename):
         # This method is only used upon instantiation to populate
@@ -384,12 +592,16 @@ class _SemiDBM(object):
             # same-value overwrite does not inherit the previous
             # version's expiry registration.
             self._retention.forget_expiry(key)
+            # A plain assignment takes the key away from any correction
+            # order that previously owned it; the order can never become
+            # eligible again, even for identical bytes.
+            self._release_owner(key)
             # Every successful single-key assignment is one delivery
             # revision (same-value overwrites included).  The record is
             # appended without an extra fsync: the legacy interface keeps
             # its sync()/close() durability promise, and sync() now also
             # fsyncs the delivery log.
-            position = self._delivery.head + 1
+            position = self._next_revision_position()
             self._delivery.append_revision(position, [(key, value)])
 
     def __contains__(self, key):
@@ -419,9 +631,11 @@ class _SemiDBM(object):
             # The deleted version is gone, so is any expiry that was
             # registered against it; a later re-insert starts fresh.
             self._retention.forget_expiry(key)
+            # The ordinary delete also takes over the key's source.
+            self._release_owner(key)
             # Every successful delete is one delivery revision carrying a
             # deletion marker.
-            position = self._delivery.head + 1
+            position = self._next_revision_position()
             self._delivery.append_revision(position, [(key, None)])
 
     def __iter__(self):
@@ -462,6 +676,8 @@ class _SemiDBM(object):
                 self._release_fd = None
             if self._retention is not None:
                 self._retention.close()
+            if self._corrections is not None:
+                self._corrections.close()
             if self._delivery is not None:
                 self._delivery.close()
             self._closed = True
@@ -496,6 +712,8 @@ class _SemiDBM(object):
             os.fsync(self._release_fd)
         if self._retention is not None:
             self._retention.fsync()
+        if self._corrections is not None:
+            self._corrections.fsync()
         if self._delivery is not None:
             self._delivery.fsync()
 
@@ -904,10 +1122,13 @@ class _SemiDBM(object):
                     self._record_delete_version(key, seq)
                     self._index.pop(key, None)
                     retention.forget_expiry(key)
+                    # Expiry takedown is an ordinary change source and
+                    # permanently releases any order owning the key.
+                    self._release_owner(key)
                 os.fsync(self._data_fd)
                 # One delivery revision carrying the whole batch, so
                 # change subscribers observe the takedown atomically too.
-                position = self._delivery.head + 1
+                position = self._next_revision_position()
                 self._delivery.append_revision(
                     position, [(key, None) for key in expired])
             return watermark
@@ -1120,6 +1341,275 @@ class _SemiDBM(object):
             self._prune_after_reader_closed()
 
     # ------------------------------------------------------------------
+    # Correction orders (identifiable, withdrawable batch corrections)
+    # ------------------------------------------------------------------
+
+    def _next_revision_position(self):
+        """Allocate a revision position that is unique even across crashes.
+
+        The corrections log remembers every position ever handed to a
+        durable correction revision, so taking the maximum of the change
+        log head and the correction log watermark prevents a rebuilt
+        revision from colliding with an earlier one after reopening.
+        """
+        return max(self._delivery.head, self._corrections.max_position) + 1
+
+    @staticmethod
+    def _normalise_order_id(order_id):
+        return _to_bytes(order_id, 'order_id')
+
+    def submit_correction(self, order_id, changes):
+        """Submit one batch correction under a unique ``order_id``.
+
+        ``changes`` follows the same rules as :meth:`batch_revise`: a
+        mapping or a sequence of ``(key, value)`` pairs, with
+        :data:`semidbm.DELETE` (or ``None``) meaning a deletion.  The
+        whole batch is one atomic revision and one change-log entry.
+
+        On success the order becomes the current change source of every
+        key it touches, including keys it deletes.  The revision is
+        durable (synced to disk) before this returns; the returned
+        position is also the subscriber-visible change position.
+
+        :raises semidbm.CorrectionError: if ``order_id`` was already
+            used (including by an order that has since been withdrawn).
+        :raises semidbm.BatchError: if the batch is empty, lists a key
+            twice, or deletes a key that is not currently live.
+        """
+        order_id = self._normalise_order_id(order_id)
+        ops = normalize_operations(changes)
+        with self._lock:
+            self._check_open()
+            self._check_writable('submit a correction order')
+            if self._corrections.has_order(order_id):
+                raise CorrectionError(
+                    'Correction order id %r has already been used and '
+                    'cannot be reused.' % (order_id,))
+            for key, value in ops:
+                if value is None and key not in self._index:
+                    raise BatchError(
+                        'cannot delete missing key %r in correction '
+                        'order %r' % (key, order_id))
+            # Snapshot the pre-state of every key before writing.  These
+            # bytes (and the previous change source of each key) are
+            # persisted with the order so a later withdrawal works across
+            # compaction and reopening.
+            entries = []
+            for key, value in ops:
+                if key in self._index:
+                    old_offset, old_size = self._index[key]
+                    pre_value = self._read_value_at(key, old_offset,
+                                                     old_size)
+                else:
+                    pre_value = None
+                previous_owner = self._corrections.owners.get(key)
+                entries.append((key, pre_value, previous_owner, value))
+            position = self._next_revision_position()
+            data_start = self._current_offset
+            blobs = []
+            running_offset = data_start
+            for key, _pre, _owner, value in entries:
+                if value is None:
+                    blob = self._delete_blob(key)
+                    blobs.append((key, None, blob))
+                    running_offset += len(blob)
+                else:
+                    key_size = len(key)
+                    checksum = struct.pack(
+                        '!I', crc32(key + value) & 0xffffffff)
+                    blob = (struct.pack('!ii', key_size, len(value)) +
+                            key + value + checksum)
+                    value_offset = running_offset + 8 + key_size
+                    blobs.append((key, (value_offset, len(value)), blob))
+                    running_offset += len(blob)
+            data_end = running_offset
+            # Commit the order bookkeeping first and durably: if the
+            # process dies while writing the data records, reopening
+            # finishes the committed submission from this frame.
+            self._corrections.remember_submission(order_id, position,
+                                                  data_end, entries)
+            try:
+                for _key, _loc, blob in blobs:
+                    _fault_point(self._data_filename)
+                    _write_all(self._data_fd, blob)
+            except Exception:
+                os.ftruncate(self._data_fd, self._current_offset)
+                raise
+            # One shared sequence number for the whole correction so
+            # snapshot readers see all of it at one position.
+            self._seq += 1
+            seq = self._seq
+            for key, loc, blob in blobs:
+                self._current_offset += len(blob)
+                if loc is None:
+                    self._record_delete_version(key, seq)
+                    del self._index[key]
+                    self._retention.forget_expiry(key)
+                else:
+                    self._record_set_version(key, loc[0], loc[1], seq)
+                    self._index[key] = loc
+                    self._retention.forget_expiry(key)
+            os.fsync(self._data_fd)
+            self._delivery.append_revision(
+                position,
+                [(key, None if value is None else value)
+                 for key, _pre, _owner, value in entries],
+                REVISION_CORRECTION_SUBMIT, order_id)
+            self._delivery.fsync()
+            return position
+
+    def withdraw_correction(self, order_id):
+        """Withdraw a previously submitted correction order as one unit.
+
+        Eligibility: the order must still be the current change source of
+        every key it touched.  On success each key returns to the content
+        (or absent state) it had immediately before the order was
+        submitted and the previous change source is restored.  The
+        restored bodies are ordinary assignments, so they follow the
+        normal expiry rules (no expiry is inherited).  The withdrawal is
+        one subscriber-visible revision containing every restore, and is
+        durable before this returns its position.
+
+        Repeatedly withdrawing an already withdrawn order -- including
+        after closing and reopening the database -- is idempotent and
+        keeps returning the original withdrawal position without creating
+        another change.
+
+        :raises semidbm.CorrectionConflict: if at least one key has since
+            been overwritten, deleted or taken down by another change
+            source.  The exception names the blocking keys and the whole
+            order is left unchanged.
+        :raises semidbm.CorrectionError: if the order id is unknown.
+        """
+        order_id = self._normalise_order_id(order_id)
+        with self._lock:
+            self._check_open()
+            self._check_writable('withdraw a correction order')
+            order = self._corrections.orders.get(order_id)
+            if order is None:
+                raise CorrectionError(
+                    'Unknown correction order %r.' % (order_id,))
+            if order['withdrawn']:
+                # Idempotent, including after reopening: no second change
+                # is ever produced.
+                return order['withdraw_position']
+            blocking = self._corrections.blocking_keys(order_id)
+            if blocking:
+                raise CorrectionConflict(order_id, blocking)
+            position = self._next_revision_position()
+            # Compute the exact end offset of the restore batch, so crash
+            # recovery can distinguish a fully written batch from a torn
+            # one without inspecting later, unrelated key states.
+            restore_blobs = []
+            running_offset = self._current_offset
+            for key, pre_value, _owner, _new in order['entries']:
+                if pre_value is None:
+                    blob = self._delete_blob(key)
+                    restore_blobs.append((key, None, blob))
+                    running_offset += len(blob)
+                else:
+                    key_size = len(key)
+                    checksum = struct.pack(
+                        '!I', crc32(key + pre_value) & 0xffffffff)
+                    blob = (struct.pack('!ii', key_size, len(pre_value)) +
+                            key + pre_value + checksum)
+                    value_offset = running_offset + 8 + key_size
+                    restore_blobs.append(
+                        (key, (value_offset, len(pre_value)), blob))
+                    running_offset += len(blob)
+            data_end = running_offset
+            # Durable withdrawal bookkeeping first; a crash before the
+            # data records finish is completed on reopen.
+            self._corrections.remember_withdrawal(order_id, position,
+                                                  data_end)
+            try:
+                # Write every restore record before touching any in
+                # memory state, so a write failure leaves the handle's
+                # index consistent with the pre-call live state (the
+                # durable withdrawal frame is finished on reopen).
+                for _key, _loc, blob in restore_blobs:
+                    _fault_point(self._data_filename)
+                    _write_all(self._data_fd, blob)
+            except Exception:
+                os.ftruncate(self._data_fd, self._current_offset)
+                raise
+            # The whole batch is on disk; publish it under one sequence
+            # number and update the index atomically with respect to
+            # snapshot readers.
+            self._seq += 1
+            seq = self._seq
+            for key, loc, blob in restore_blobs:
+                self._current_offset += len(blob)
+                if loc is None:
+                    self._record_delete_version(key, seq)
+                    del self._index[key]
+                else:
+                    self._record_set_version(key, loc[0], loc[1], seq)
+                    self._index[key] = loc
+                    # Restored content is a plain assignment and does not
+                    # inherit the replaced version's expiry.
+                    self._retention.forget_expiry(key)
+            os.fsync(self._data_fd)
+            self._delivery.append_revision(
+                position,
+                [(key, pre_value)
+                 for key, pre_value, _owner, _new in order['entries']],
+                REVISION_CORRECTION_WITHDRAW, order_id)
+            self._delivery.fsync()
+            return position
+
+    def try_withdraw_correction(self, order_id):
+        """Withdraw an order without raising on lost eligibility.
+
+        Returns the withdrawal position on success.  If the order is
+        blocked by later change sources, returns a tuple
+        ``(False, blocking_keys)`` instead of raising
+        :class:`semidbm.CorrectionConflict`, leaving the whole order
+        untouched.  Unknown or already withdrawn orders behave exactly
+        like :meth:`withdraw_correction` (an error, or the idempotent
+        original position respectively).
+        """
+        try:
+            return self.withdraw_correction(order_id)
+        except CorrectionConflict as conflict:
+            return False, list(conflict.blocking_keys)
+
+    def correction_order(self, order_id):
+        """Return a :class:`semidbm.corrections.CorrectionOrder` handle
+        for an existing order, or ``None`` if the id is unknown."""
+        self._check_open()
+        order_id = self._normalise_order_id(order_id)
+        if not self._corrections.has_order(order_id):
+            return None
+        return CorrectionOrder(self, order_id)
+
+    def correction_is_withdrawn(self, order_id):
+        """Whether ``order_id`` has been successfully withdrawn."""
+        self._check_open()
+        order_id = self._normalise_order_id(order_id)
+        order = self._corrections.orders.get(order_id)
+        if order is None:
+            raise CorrectionError(
+                'Unknown correction order %r.' % (order_id,))
+        return order['withdrawn']
+
+    def correction_blocking_keys(self, order_id):
+        """Return the keys currently blocking withdrawal of ``order_id``.
+
+        An empty tuple means the order can be withdrawn right now.
+        :raises semidbm.CorrectionError: if the id is unknown or the
+            order has already been withdrawn.
+        """
+        self._check_open()
+        order_id = self._normalise_order_id(order_id)
+        blocking = self._corrections.blocking_keys(order_id)
+        if blocking is None:
+            raise CorrectionError(
+                'Correction order %r is unknown or already withdrawn.'
+                % (order_id,))
+        return list(blocking)
+
+    # ------------------------------------------------------------------
     # Batch revisions and durable change delivery
     # ------------------------------------------------------------------
 
@@ -1178,7 +1668,10 @@ class _SemiDBM(object):
                     self._record_set_version(key, loc[0], loc[1], seq)
                     self._index[key] = loc
                     self._retention.forget_expiry(key)
-            position = self._delivery.head + 1
+                # An unlabelled batch revision is an ordinary change
+                # source: it permanently releases any order owning the key.
+                self._release_owner(key)
+            position = self._next_revision_position()
             self._delivery.append_revision(
                 position,
                 [(key, None if value is None else value)
@@ -1263,6 +1756,13 @@ class _SemiDBM(object):
             # value's offset.  Done while no other process can interleave.
             if self._writable and self._retention is not None:
                 self._retention.compact(self._renamer, offset_remap)
+                self._fsync_dir()
+            # Rewrite the correction order log: active orders keep their
+            # inline pre-states (which the data compaction above also
+            # carried for open snapshot readers), withdrawn orders shrink
+            # to their withdrawal markers.
+            if self._writable and self._corrections is not None:
+                self._corrections.compact(self._renamer)
                 self._fsync_dir()
             # Reclaim change-history space that every registered
             # downstream has acknowledged, and checkpoint the subscriber
@@ -1456,6 +1956,8 @@ class _SemiDBMReadOnly(_SemiDBM):
             self._release_fd = None
         if self._retention is not None:
             self._retention.close()
+        if self._corrections is not None:
+            self._corrections.close()
         if self._delivery is not None:
             self._delivery.close()
         self._closed = True
@@ -1486,6 +1988,10 @@ class _SemiDBMNew(_SemiDBM):
                          os.path.join(self._dbdir, 'changes' + _COMPACT_SUFFIX),
                          os.path.join(self._dbdir,
                                       'subscribers' + _COMPACT_SUFFIX),
+                         os.path.join(self._dbdir, CORRECTIONS_FILE_NAME),
+                         os.path.join(self._dbdir,
+                                      CORRECTIONS_FILE_NAME +
+                                      CORRECTIONS_COMPACT_SUFFIX),
                          os.path.join(self._dbdir, RETENTION_FILE_NAME),
                          os.path.join(self._dbdir,
                                       RETENTION_FILE_NAME +

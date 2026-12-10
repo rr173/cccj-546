@@ -36,6 +36,14 @@ framing as the release log::
     2 bytes   major version (!H)
     2 bytes   minor version (!H)
 
+Format minor version 1 additionally writes an 8 byte baseline (!Q)
+immediately after the header: one below the smallest revision position
+the log can still contain after a compaction (0 while nothing has been
+reclaimed).  It lets a reopened database distinguish "position never
+existed" from "position was reclaimed after every subscriber confirmed
+it".  Files written by older versions (minor 0, no baseline word) load
+unchanged with a baseline of zero.
+
 followed by records::
 
     4 bytes   payload length N (!I)
@@ -44,7 +52,7 @@ followed by records::
 
 A change payload is::
 
-    1 byte    payload version (!B), currently 1
+    1 byte    payload version (!B): 1 or 2
     8 bytes   revision position (!Q)
     4 bytes   operation count (!I)
     repeated per operation:
@@ -54,6 +62,14 @@ A change payload is::
         if assign:
             4 bytes value length (!I)
             ...     value bytes
+
+Payload version 2 additionally carries revision metadata after the
+operations::
+
+    1 byte    revision kind (!B): 1 = plain revision,
+              2 = correction order submission, 3 = correction withdrawal
+    4 bytes   order id length (!I), order id bytes
+              (length 0 for plain revisions)
 
 The subscriber registry/acknowledgement log (``<dbdir>/subscribers``)
 uses magic ``SEMS`` and the same framing.  Its payload is::
@@ -85,12 +101,19 @@ COMPACT_SUFFIX = '.compact'
 
 CHANGES_FILE_IDENTIFIER = b'\x53\x45\x4d\x43'   # b"SEMC"
 SUBSCRIBERS_FILE_IDENTIFIER = b'\x53\x45\x4d\x53'  # b"SEMS"
-DELIVERY_FILE_VERSION = (1, 0)
+DELIVERY_FILE_VERSION = (1, 1)
 _PAYLOAD_VERSION = 1
 
 # Operation kinds in change payloads.
 OP_SET = 1
 OP_DELETE = 2
+
+# Revision kinds (what produced a change-log revision).  Plain legacy
+# writes and unlabelled batch revisions are REVISION_PLAIN; correction
+# order submissions and withdrawals carry their order id.
+REVISION_PLAIN = 1
+REVISION_CORRECTION_SUBMIT = 2
+REVISION_CORRECTION_WITHDRAW = 3
 
 # Subscriber log record kinds.
 SUB_REGISTER = 1
@@ -164,7 +187,7 @@ class Operation(namedtuple('Operation', ('key', 'value'))):
 
 
 class Change(int):
-    """One committed revision (a batch or a single legacy write).
+    """One committed revision (a batch, a correction or a single legacy write).
 
     The object is an ``int`` equal to its stable :attr:`position`, so it
     can be passed directly to :meth:`Subscriber.ack` and compared with
@@ -172,14 +195,23 @@ class Change(int):
     through :attr:`operations` (and the ``ops``/``changes``/``entries``
     aliases), as :class:`Operation` objects or ``(key, value)`` pairs
     where deletions carry :data:`DELETE`.
+
+    :attr:`kind` says what produced the revision
+    (:data:`REVISION_PLAIN`, :data:`REVISION_CORRECTION_SUBMIT` or
+    :data:`REVISION_CORRECTION_WITHDRAW`); :attr:`order_id` is the
+    correction order id (bytes) for the two correction kinds, else
+    ``None``.
     """
 
     # An ``int`` subtype cannot declare nonempty ``__slots__`` (CPython
     # raises "nonempty __slots__ not supported for subtype of 'int'"), so
     # the operations are carried in a regular instance attribute.
-    def __new__(cls, position, operations):
+    def __new__(cls, position, operations, revision_kind=REVISION_PLAIN,
+                order_id=None):
         obj = int.__new__(cls, int(position))
         obj._operations = tuple(operations)
+        obj._kind = int(revision_kind)
+        obj._order_id = order_id
         return obj
 
     @property
@@ -196,6 +228,26 @@ class Change(int):
     def operations(self):
         """Tuple of :class:`Operation` in submission order."""
         return self._operations
+
+    @property
+    def kind(self):
+        """What produced this revision (one of the ``REVISION_*`` consts)."""
+        return self._kind
+
+    @property
+    def order_id(self):
+        """Correction order id (bytes) for correction revisions, else None."""
+        return self._order_id
+
+    @property
+    def is_correction(self):
+        """Whether the revision belongs to a correction order."""
+        return self._kind != REVISION_PLAIN
+
+    @property
+    def is_withdrawal(self):
+        """Whether the revision is a correction order withdrawal."""
+        return self._kind == REVISION_CORRECTION_WITHDRAW
 
     ops = operations
     changes = operations
@@ -251,7 +303,8 @@ class Change(int):
     def as_tuple(self):
         return (int(self), tuple((op.key,
                                   None if op.deleted else op.value)
-                                 for op in self._operations))
+                                 for op in self._operations),
+                self._kind, self._order_id)
 
     def __eq__(self, other):
         if isinstance(other, Change):
@@ -356,8 +409,10 @@ def _frame(payload):
             _CHECKSUM_STRUCT.pack(crc32(payload) & 0xffffffff))
 
 
-def changes_file_header():
-    return CHANGES_FILE_IDENTIFIER + _HEADER_STRUCT.pack(*DELIVERY_FILE_VERSION)
+def changes_file_header(baseline=0):
+    return (CHANGES_FILE_IDENTIFIER +
+            _HEADER_STRUCT.pack(*DELIVERY_FILE_VERSION) +
+            _U64_STRUCT.pack(int(baseline)))
 
 
 def subscribers_file_header():
@@ -365,9 +420,10 @@ def subscribers_file_header():
             _HEADER_STRUCT.pack(*DELIVERY_FILE_VERSION))
 
 
-def encode_change_payload(position, ops):
+def encode_change_payload(position, ops, revision_kind=REVISION_PLAIN,
+                          order_id=None):
     """Serialize one revision.  ``ops`` is ``[(key, value_or_None)]``."""
-    out = [_U8_STRUCT.pack(_PAYLOAD_VERSION), _U64_STRUCT.pack(int(position)),
+    out = [_U8_STRUCT.pack(2), _U64_STRUCT.pack(int(position)),
            _U32_STRUCT.pack(len(ops))]
     for key, value in ops:
         out.append(_U32_STRUCT.pack(len(key)))
@@ -378,15 +434,26 @@ def encode_change_payload(position, ops):
             out.append(_U8_STRUCT.pack(OP_SET))
             out.append(_U32_STRUCT.pack(len(value)))
             out.append(value)
+    order_bytes = b'' if order_id is None else _to_bytes(order_id,
+                                                         'order_id')
+    out.append(_U8_STRUCT.pack(int(revision_kind)))
+    out.append(_U32_STRUCT.pack(len(order_bytes)))
+    out.append(order_bytes)
     return b''.join(out)
 
 
-def encode_change_record(position, ops):
-    return _frame(encode_change_payload(position, ops))
+def encode_change_record(position, ops, revision_kind=REVISION_PLAIN,
+                         order_id=None):
+    return _frame(encode_change_payload(position, ops, revision_kind,
+                                        order_id))
 
 
 def parse_change_payload(payload):
-    """Return ``(position, [(key, value_or_None), ...])`` or None."""
+    """Return ``(position, ops, revision_kind, order_id)`` or None.
+
+    Version 1 records (written by older library versions) decode as plain
+    revisions with no order id.
+    """
     try:
         pos = 0
         cursor = 0
@@ -394,7 +461,7 @@ def parse_change_payload(payload):
             return None
         version = payload[cursor]
         cursor += 1
-        if version != _PAYLOAD_VERSION:
+        if version not in (1, 2):
             return None
         (position,) = _U64_STRUCT.unpack_from(payload, cursor)
         cursor += _U64_STRUCT.size
@@ -424,9 +491,26 @@ def parse_change_payload(payload):
                 ops.append((key, value))
             else:
                 return None
+        if version == 1:
+            if cursor != len(payload):
+                return None
+            return position, ops, REVISION_PLAIN, None
+        if len(payload) - cursor < _U8_STRUCT.size + _U32_STRUCT.size:
+            return None
+        (revision_kind,) = _U8_STRUCT.unpack_from(payload, cursor)
+        cursor += 1
+        if revision_kind not in (REVISION_PLAIN, REVISION_CORRECTION_SUBMIT,
+                                 REVISION_CORRECTION_WITHDRAW):
+            return None
+        (order_len,) = _U32_STRUCT.unpack_from(payload, cursor)
+        cursor += _U32_STRUCT.size
+        order_id = payload[cursor:cursor + order_len]
+        if len(order_id) != order_len:
+            return None
+        cursor += order_len
         if cursor != len(payload):
             return None
-        return position, ops
+        return position, ops, revision_kind, (order_id or None)
     except (struct.error, IndexError):
         return None
 
@@ -498,6 +582,10 @@ class _FrameLog(object):
 
     magic = b''
     header_factory = staticmethod(changes_file_header)
+
+    # Subclasses with metadata in the file header (the change log's
+    # baseline word) override this.
+    header_length = FILE_HEADER_SIZE
 
     def __init__(self, path, writable):
         self.path = path
@@ -644,7 +732,7 @@ class _FrameLog(object):
         new_index = []
         try:
             _write_all_fd(fd, header)
-            offset = FILE_HEADER_SIZE
+            offset = self.header_length
             for key in keys:
                 old_offset, frame_len, decoded = self.records[key]
                 frame = _pread_all(self.fd, frame_len, old_offset)
@@ -671,7 +759,7 @@ class _FrameLog(object):
         self.order = []
         for key, offset, frame_len, decoded in new_index:
             self._remember_at(key, offset, frame_len, decoded)
-        self.valid_size = FILE_HEADER_SIZE + sum(
+        self.valid_size = self.header_length + sum(
             item[2] for item in new_index)
         if self.writable:
             self.fd = os.open(self.path,
@@ -689,9 +777,19 @@ class ChangeLog(_FrameLog):
     """The ``changes`` revision log."""
 
     magic = CHANGES_FILE_IDENTIFIER
+    # Minor v1 headers carry an 8 byte baseline position after the
+    # standard 8 byte file header.
+    baseline_size = 8
+
+    @property
+    def header_length(self):
+        return FILE_HEADER_SIZE + self.baseline_size
 
     def __init__(self, dbdir, writable):
         self.dbdir = dbdir
+        # One below the smallest position the on-disk log may hold.
+        self.base_position = 0
+        self._frame_origin = FILE_HEADER_SIZE + self.baseline_size
         super(ChangeLog, self).__init__(
             os.path.join(dbdir, CHANGES_FILE_NAME), writable)
         # position -> Change
@@ -706,13 +804,98 @@ class ChangeLog(_FrameLog):
         return changes_file_header()
 
     def _header(self):
-        return changes_file_header()
+        return changes_file_header(self.base_position)
+
+    def _load(self):
+        if not os.path.exists(self.path):
+            if self.writable:
+                self._create_with_header()
+                self.valid_size = self._header_length()
+                self.fd = os.open(self.path,
+                                  os.O_RDWR | os.O_CREAT | os.O_APPEND,
+                                  0o666)
+            else:
+                self.fd = None
+                self.valid_size = 0
+            return
+        actual_size = os.path.getsize(self.path)
+        min_header = FILE_HEADER_SIZE
+        if actual_size < min_header:
+            if self.writable:
+                os.truncate(self.path, 0)
+                with open(self.path, 'wb') as f:
+                    f.write(self._header())
+                self.valid_size = self._header_length()
+            else:
+                self.valid_size = actual_size
+            return
+        # Read the baseline (minor v1 only) before scanning frames.
+        with open(self.path, 'rb') as f:
+            head = f.read(FILE_HEADER_SIZE)
+            major, minor = _HEADER_STRUCT.unpack(head[4:])
+            if minor >= 1 and actual_size >= FILE_HEADER_SIZE + \
+                    self.baseline_size:
+                (self.base_position,) = _U64_STRUCT.unpack(
+                    f.read(self.baseline_size))
+                self._frame_origin = self._header_length()
+            else:
+                # Older 1.0 file: frames begin right after the 8 byte
+                # header and there is no baseline word.
+                self.base_position = 0
+                self._frame_origin = FILE_HEADER_SIZE
+        self._scan(actual_size)
+        if self.valid_size < actual_size and self.writable:
+            os.truncate(self.path, self.valid_size)
+        if self.writable:
+            self.fd = os.open(self.path,
+                              os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o666)
+        else:
+            self.fd = os.open(self.path, os.O_RDONLY)
+
+    def _header_length(self):
+        return FILE_HEADER_SIZE + self.baseline_size
+
+    def _scan(self, actual_size):
+        # Skip the frame header plus the baseline word on minor v1 files.
+        self.valid_size = self._frame_origin
+        with open(self.path, 'rb') as f:
+            header = f.read(FILE_HEADER_SIZE)
+            if len(header) < FILE_HEADER_SIZE or header[:4] != self.magic:
+                from semidbm.exceptions import DBMLoadError
+                raise DBMLoadError(
+                    'File is not a semidbm %s log file.'
+                    % os.path.basename(self.path))
+            f.seek(self._frame_origin)
+            while True:
+                frame_start = f.tell()
+                len_bytes = f.read(_RECORD_LEN_STRUCT.size)
+                if len(len_bytes) < _RECORD_LEN_STRUCT.size:
+                    return
+                (length,) = _RECORD_LEN_STRUCT.unpack(len_bytes)
+                if length < 1 or length > _MAX_FRAME_PAYLOAD:
+                    return
+                frame_total = (_RECORD_LEN_STRUCT.size + length +
+                               _CHECKSUM_STRUCT.size)
+                if frame_start + frame_total > actual_size:
+                    return
+                blob = f.read(length + _CHECKSUM_STRUCT.size)
+                if len(blob) < length + _CHECKSUM_STRUCT.size:
+                    return
+                payload, checksum_bytes = blob[:length], blob[length:]
+                (expected,) = _CHECKSUM_STRUCT.unpack(checksum_bytes)
+                if crc32(payload) & 0xffffffff != expected:
+                    return
+                decoded = self._decode(payload)
+                if decoded is None:
+                    return
+                self._remember(frame_start, frame_total, decoded)
+                self.valid_size = frame_start + frame_total
 
     def _decode(self, payload):
         return parse_change_payload(payload)
 
     def _remember(self, frame_start, frame_total, decoded):
-        position, ops = decoded
+        position = decoded[0]
         self.records[position] = (frame_start, frame_total, decoded)
         self.order.append(position)
 
@@ -725,10 +908,13 @@ class ChangeLog(_FrameLog):
         self.order = sorted(self.records.keys())
         if self.order:
             self.head = self.order[-1]
+        # The baseline comes from the file header and is authoritative;
+        # an empty compacted log still remembers the reclaimed prefix.
 
-    def append_revision(self, position, ops):
-        frame = encode_change_record(position, ops)
-        decoded = (position, ops)
+    def append_revision(self, position, ops,
+                        revision_kind=REVISION_PLAIN, order_id=None):
+        frame = encode_change_record(position, ops, revision_kind, order_id)
+        decoded = (position, ops, revision_kind, order_id)
         self.append_frame(frame, decoded)
         if position > self.head:
             self.head = position
@@ -741,9 +927,10 @@ class ChangeLog(_FrameLog):
         if position not in self.records:
             raise KeyError(position)
         _offset, _length, decoded = self.records[position]
-        _position, ops = decoded
+        _position, ops, revision_kind, order_id = decoded
         return Change(position, [Operation(k, DELETE if v is None else v)
-                                 for k, v in ops])
+                                 for k, v in ops],
+                      revision_kind, order_id)
 
     def changes_after(self, ack, limit=None):
         """Return up to ``limit`` Changes with position > ``ack``, ordered."""
@@ -763,7 +950,10 @@ class ChangeLog(_FrameLog):
         Returns True if the log was rewritten.  ``watermark is None``
         means no subscriber acknowledgement exists yet and nothing is
         reclaimed.  The sentinel :data:`DROP_ALL_REVISIONS` (used when
-        there are no subscribers at all) reclaims every revision.
+        there are no subscribers at all) reclaims every revision.  The
+        new file's header records the reclaimed baseline so a reopened
+        database never mistakes an intentionally dropped prefix for a
+        missing revision.
         """
         if watermark is None:
             return False
@@ -771,15 +961,19 @@ class ChangeLog(_FrameLog):
             return False
         if watermark == DROP_ALL_REVISIONS:
             keep = []
+            new_baseline = self.head
         else:
             keep = [p for p in self.order if p > int(watermark)]
-        if len(keep) == len(self.order):
+            new_baseline = max(self.base_position, int(watermark))
+        if len(keep) == len(self.order) and \
+                new_baseline == self.base_position:
             return False
         temp_path = self.path + COMPACT_SUFFIX
         if os.path.exists(temp_path):
             os.remove(temp_path)
-        new_index = self.rotate_from_frames(temp_path, keep,
-                                            changes_file_header())
+        new_index = self.rotate_from_frames(
+            temp_path, keep, changes_file_header(new_baseline))
+        self.base_position = new_baseline
         self.replace_file(renamer, temp_path, new_index)
         self._rebuild_order()
         return True
@@ -956,8 +1150,10 @@ class DeliveryStore(object):
     def head(self):
         return self.changes.head
 
-    def append_revision(self, position, ops):
-        self.changes.append_revision(position, ops)
+    def append_revision(self, position, ops,
+                        revision_kind=REVISION_PLAIN, order_id=None):
+        self.changes.append_revision(position, ops, revision_kind,
+                                     order_id)
 
     def get_change(self, position):
         return self.changes.get_change(position)

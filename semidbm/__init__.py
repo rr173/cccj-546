@@ -7,10 +7,11 @@ from semidbm.db import DBMChecksumError
 from semidbm.exceptions import (
     ReviewError, ReviewConflict, DeliveryError, BatchError, SubscriberError,
     AckError, ExpiryError, WatermarkError, HoldError, HoldClosed,
-    TransactionError)
+    TransactionError, CorrectionError, CorrectionConflict)
 from semidbm.review import Review, ReleaseCredential
 from semidbm.retention import Evidence
 from semidbm.transaction import ReadTransaction
+from semidbm.corrections import CorrectionOrder
 from semidbm.delivery import DELETE, DELETE_MARKER
 
 

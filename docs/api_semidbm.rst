@@ -29,6 +29,18 @@ Read transactions
 .. autoclass:: semidbm.transaction.ReadTransaction
     :members:
 
+Correction orders
+=================
+
+A correction order is a batch revision submitted under a caller chosen,
+unique order id.  A successful submission becomes the current change
+source of every key it touches; as long as it stays the source of all of
+them it can be withdrawn as one unit, restoring each key's pre-order
+content (or absent state) and previous change source.
+
+.. autoclass:: semidbm.corrections.CorrectionOrder
+    :members:
+
 Exceptions
 ==========
 
@@ -45,4 +57,10 @@ Exceptions
     :members:
 
 .. autoclass:: semidbm.exceptions.TransactionError
+    :members:
+
+.. autoclass:: semidbm.exceptions.CorrectionError
+    :members:
+
+.. autoclass:: semidbm.exceptions.CorrectionConflict
     :members:

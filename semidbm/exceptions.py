@@ -64,3 +64,25 @@ class HoldClosed(HoldError):
 
 class TransactionError(DBMError):
     """A read transaction is invalid (for example already closed)."""
+
+
+class CorrectionError(DeliveryError):
+    """Base class for correction order problems."""
+
+
+class CorrectionConflict(CorrectionError):
+    """A correction order cannot be withdrawn because one or more of its
+    keys have since been given another change source.
+
+    The blocking keys are available on :attr:`blocking_keys`.
+    """
+
+    def __init__(self, order_id, blocking_keys, message=None):
+        self.order_id = order_id
+        self.blocking_keys = tuple(blocking_keys)
+        if message is None:
+            message = (
+                'Correction order %r cannot be withdrawn: the following '
+                'keys have since been modified by another change source: '
+                '%r' % (order_id, list(self.blocking_keys)))
+        super(CorrectionConflict, self).__init__(message)
