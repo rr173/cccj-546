@@ -23,11 +23,15 @@ from binascii import crc32
 import struct
 
 from semidbm.exceptions import (
-    DBMLoadError, DBMChecksumError, DBMError, ReviewError, ReviewConflict)
+    DBMLoadError, DBMChecksumError, DBMError, ReviewError, ReviewConflict,
+    DeliveryError, SubscriberError, AckError)
 from semidbm.loaders import _DELETED, FILE_FORMAT_VERSION, FILE_IDENTIFIER
 from semidbm.review import (
     Review, ReleaseCredential, RELEASE_HEADER_SIZE, encode_release_record,
     parse_release_records, release_file_header, _to_bytes)
+from semidbm.delivery import (
+    DeliveryStore, Subscriber, DeliveryFacade, Change, Operation, DELETE,
+    normalize_operations)
 from semidbm import compat
 
 
@@ -89,6 +93,14 @@ class _SemiDBM(object):
         # review id -> ReleaseCredential (persisted in the release log)
         self._credentials = {}
         self._release_valid_size = 0
+        # --- Batch revisions and durable change delivery ---
+        # DeliveryStore owns the ``changes`` revision log and the
+        # ``subscribers`` registry/acknowledgement log.
+        self._delivery = None
+        # subscriber name -> Subscriber handle (cached per db handle)
+        self._subscriber_handles = {}
+        # Convenience facade: db.delivery.submit/register/claim/ack.
+        self.delivery = DeliveryFacade(self)
         self._load_db()
 
     def _check_open(self):
@@ -117,6 +129,11 @@ class _SemiDBM(object):
         self._data_fd = os.open(self._data_filename, compat.DATA_OPEN_FLAGS)
         self._current_offset = os.lseek(self._data_fd, 0, os.SEEK_END)
         self._load_release_log()
+        # Load (and crash-recover) the revision delivery logs.  This also
+        # removes stale .compact leftovers from an interrupted log
+        # rewrite.
+        self._delivery = DeliveryStore(
+            self._dbdir, writable=self._writable, renamer=self._renamer)
 
     def _load_index(self, filename):
         # This method is only used upon instantiation to populate
@@ -261,6 +278,13 @@ class _SemiDBM(object):
             # Update the in memory index.
             self._index[key] = (value_offset, val_size)
             self._current_offset += len(blob)
+            # Every successful single-key assignment is one delivery
+            # revision (same-value overwrites included).  The record is
+            # appended without an extra fsync: the legacy interface keeps
+            # its sync()/close() durability promise, and sync() now also
+            # fsyncs the delivery log.
+            position = self._delivery.head + 1
+            self._delivery.append_revision(position, [(key, value)])
 
     def __contains__(self, key):
         return key in self._index
@@ -286,6 +310,10 @@ class _SemiDBM(object):
             self._track_delete(key)
             del self._index[key]
             self._current_offset += len(blob)
+            # Every successful delete is one delivery revision carrying a
+            # deletion marker.
+            position = self._delivery.head + 1
+            self._delivery.append_revision(position, [(key, None)])
 
     def __iter__(self):
         for key in self._index:
@@ -323,6 +351,8 @@ class _SemiDBM(object):
             if self._release_fd is not None:
                 os.close(self._release_fd)
                 self._release_fd = None
+            if self._delivery is not None:
+                self._delivery.close()
             self._closed = True
             self._invalidate_reviews()
 
@@ -350,6 +380,8 @@ class _SemiDBM(object):
         os.fsync(self._data_fd)
         if self._release_fd is not None:
             os.fsync(self._release_fd)
+        if self._delivery is not None:
+            self._delivery.fsync()
 
     # ------------------------------------------------------------------
     # Range reviews: version tracking
@@ -358,9 +390,17 @@ class _SemiDBM(object):
     def _track_set(self, key, offset, size):
         # Called with the lock held after a set was written to disk.
         self._seq += 1
+        self._record_set_version(key, offset, size, self._seq)
+
+    def _record_set_version(self, key, offset, size, seq):
+        # Record a set version at an explicit sequence number.  For the
+        # legacy path ``seq`` is the freshly bumped self._seq; a batch
+        # revision passes one shared seq for all of its keys so a review
+        # opened between batches sees the whole batch at one position.
+        # Called before self._index[key] is updated, so the old entry is
+        # still visible for the pre-session version (seq 0).
         if not self._reviews:
             return
-        seq = self._seq
         vs = self._versions.get(key)
         if vs is None:
             if key in self._index:
@@ -380,9 +420,13 @@ class _SemiDBM(object):
     def _track_delete(self, key):
         # Called with the lock held after a delete was written to disk.
         self._seq += 1
+        self._record_delete_version(key, self._seq)
+
+    def _record_delete_version(self, key, seq):
+        # Record a tombstone at an explicit sequence number.  Called
+        # before del self._index[key].
         if not self._reviews:
             return
-        seq = self._seq
         vs = self._versions.get(key)
         if vs is None:
             old_offset, old_size = self._index[key]
@@ -647,6 +691,28 @@ class _SemiDBM(object):
             self._versions = new_versions
             self._current_offset = new_offset
             self._fsync_dir()
+            # Reclaim change-history space that every registered
+            # downstream has acknowledged, and checkpoint the subscriber
+            # registry.  Unacknowledged revisions are preserved and the
+            # saved acknowledgement cursors are carried over unchanged.
+            self._compact_delivery_logs()
+
+    def _compact_delivery_logs(self):
+        """Garbage collect the delivery logs according to subscriber
+        acknowledgement watermarks.
+
+        Called with the lock held by :meth:`compact`.  Each log rewrite is
+        a temp-file + fsync + atomic rename with the old fd closed before
+        the rename, so an interrupted rewrite leaves the previous log
+        intact (the stale ``.compact`` file is removed on open) and no
+        deleted-but-open log inode lingers in disk accounting.
+        """
+        if self._delivery is None or not self._writable:
+            return
+        try:
+            self._delivery.compact()
+        finally:
+            self._fsync_dir()
 
     def _write_compacted(self, compact_filename):
         # Streams the live records (plus the historical versions pinned
@@ -773,6 +839,11 @@ class _SemiDBMReadOnly(_SemiDBM):
         if self._closed:
             return
         os.close(self._data_fd)
+        if self._release_fd is not None:
+            os.close(self._release_fd)
+            self._release_fd = None
+        if self._delivery is not None:
+            self._delivery.close()
         self._closed = True
         self._invalidate_reviews()
 
@@ -795,7 +866,12 @@ class _SemiDBMNew(_SemiDBM):
         # We want to create a new DB so we need to remove
         # any of the existing files in the dbdir.
         for filename in (self._data_filename, self._release_filename,
-                         self._data_filename + _COMPACT_SUFFIX):
+                         self._data_filename + _COMPACT_SUFFIX,
+                         os.path.join(self._dbdir, 'changes'),
+                         os.path.join(self._dbdir, 'subscribers'),
+                         os.path.join(self._dbdir, 'changes' + _COMPACT_SUFFIX),
+                         os.path.join(self._dbdir,
+                                      'subscribers' + _COMPACT_SUFFIX)):
             if os.path.exists(filename):
                 os.remove(filename)
 

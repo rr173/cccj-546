@@ -20,3 +20,23 @@ class ReviewConflict(ReviewError):
     Raised when a release is requested for a review whose range saw a
     successful insert, overwrite, or delete after the review was opened.
     """
+
+
+class DeliveryError(DBMError, ValueError):
+    """Base class for batch revision and change delivery problems.
+
+    It also derives from :class:`ValueError` so callers catching the
+    standard argument-error exception still see bad delivery requests.
+    """
+
+
+class BatchError(DeliveryError):
+    """A batch revision was invalid or could not be committed atomically."""
+
+
+class SubscriberError(DeliveryError):
+    """A named downstream subscriber is unknown or cannot be used."""
+
+
+class AckError(DeliveryError):
+    """An acknowledgement position is invalid (for example in the future)."""
